@@ -24,6 +24,7 @@ from specprism.core.diff import diff
 from specprism.core.gitio import DirFiles, Files, GitFiles
 from specprism.core.ir import Document
 from specprism.core.serialize import dump, dump_obj
+from specprism.extractors import swagger2
 from specprism.extractors.openapi import OpenAPI, OpenAPIConfig, UsageRule, extract, extract_file, load_spec
 
 ROOT = Path(__file__).parent.parent
@@ -317,9 +318,92 @@ def test_load_json_and_reject_non_openapi(tmp_path: Path) -> None:
     (tmp_path / "s.json").write_text(json.dumps(spec))
     assert extract_file(tmp_path / "s.json").get("api:schemas/S").attrs["minimum"] == 1e5
 
-    (tmp_path / "old.yaml").write_text("swagger: '2.0'\n")
-    with pytest.raises(ValueError, match="Swagger 2.0 is not supported: convert it to OpenAPI 3"):
-        load_spec(tmp_path / "old.yaml")
+    (tmp_path / "other.yaml").write_text("asyncapi: 3.0.0\n")
+    with pytest.raises(ValueError, match="not an OpenAPI 3.x or Swagger 2.0 document"):
+        load_spec(tmp_path / "other.yaml")
+
+
+SWAGGER = ROOT / "tests" / "swagger2"
+
+
+def test_swagger_2_extracts_like_its_openapi_3_version() -> None:
+    v2, v3 = extract_file(SWAGGER / "petstore_v2.yaml"), extract_file(SWAGGER / "petstore_v3.yaml")
+    assert v2.get("api").attrs.pop("swagger") == "2.0" and v3.get("api").attrs.pop("openapi") == "3.0.3"
+    assert diff(v2, v3) == []
+    assert len(list(v2.walk())) > 80                     # every part listed in the converter took part
+
+
+def test_swagger_2_shared_body_takes_the_operations_media_types(tmp_path: Path) -> None:
+    (tmp_path / "s.yaml").write_text("""swagger: "2.0"
+info: {title: t, version: "1"}
+parameters:
+  pet: {name: pet, in: body, schema: {type: object}}
+paths:
+  /json: {post: {parameters: [{$ref: "#/parameters/pet"}], responses: {"200": {description: ok}}}}
+  /xml:
+    post:
+      consumes: [application/xml]
+      parameters: [{$ref: "#/parameters/pet"}]
+      responses: {"200": {description: ok}}
+""")
+    doc = extract_file(tmp_path / "s.yaml")
+    assert doc.get("api:endpoints/POST ~1json/request").attrs["ref"] == "api:requestBodies/pet"
+    assert doc.get("api:endpoints/POST ~1xml/request/content/application~1xml/schema") is not None
+    assert doc.get("api:requestBodies/pet/content/application~1json/schema") is not None
+
+
+def test_swagger_2_literal_data_stays_as_written() -> None:
+    data = {"name": "a.txt", "type": "file", "x-nullable": True, "$ref": "#/definitions/Pet"}
+    s = {"type": "object", "example": data, "default": data, "enum": [data], "x-meta": data,
+         "properties": {"f": {"type": "file", "example": data}}}
+    out = swagger2.convert({"swagger": "2.0", "definitions": {"S": s}})["components"]["schemas"]["S"]
+    assert out["example"] == out["default"] == out["enum"][0] == out["x-meta"] == data
+    assert out["properties"]["f"] == {"type": "string", "format": "binary", "example": data}
+
+
+def test_swagger_2_nodes_point_into_the_2_0_file() -> None:
+    doc, lines = extract_file(SWAGGER / "petstore_v2.yaml"), (SWAGGER / "petstore_v2.yaml").read_text().splitlines()
+    for sel, needle in [("api:schemas/Pet", "Pet:"), ("api:endpoints/POST ~1pets~1{id}~1photo", "post:"),
+                        ("api:endpoints/GET ~1pets/responses/200", '"200":')]:
+        src = doc.get(sel).source
+        assert src.file.endswith("petstore_v2.yaml")
+        assert needle in lines[src.line - 2] + lines[src.line - 1]   # key line or first body line
+
+
+def test_swagger_2_without_an_equivalent_is_warned(tmp_path: Path) -> None:
+    (tmp_path / "s.yaml").write_text("""swagger: "2.0"
+info: {title: t, version: "1"}
+paths:
+  /x:
+    get:
+      schemes: [http]
+      parameters:
+        - {name: ids, in: query, type: array, items: {type: string}, collectionFormat: tsv}
+        - {name: tags, in: formData, type: array, items: {type: string}, collectionFormat: tsv}
+      responses:
+        "200":
+          description: ok
+          schema: {type: object}
+          headers: {X-Ids: {type: array, items: {type: string}, collectionFormat: pipes}}
+          examples: {text/csv: "a,b"}
+  /y:
+    get:
+      responses:
+        "200": {description: ok, schema: {$ref: "#/paths/~1x/get/responses/200/schema"}}
+securityDefinitions:
+  o: {type: oauth2, flow: device, tokenUrl: https://example.com/token, scopes: {}}
+""")
+    with pytest.warns(UserWarning) as caught:
+        doc = extract_file(tmp_path / "s.yaml")
+    messages = [str(w.message) for w in caught]
+    assert any("s.yaml:8: Swagger 2.0 collectionFormat tsv in query has no OpenAPI 3" in m for m in messages)
+    assert any("s.yaml:9: Swagger 2.0 collectionFormat tsv in formData has no OpenAPI 3" in m for m in messages)
+    assert any("Swagger 2.0 schemes ['http'] without a host has no OpenAPI 3 equivalent" in m for m in messages)
+    assert any("collectionFormat pipes in a header has no OpenAPI 3 equivalent" in m for m in messages)
+    assert any("examples for text/csv, not a media type the response has: dropped" in m for m in messages)
+    assert any("oauth2 flow 'device' is unknown: read as implicit" in m for m in messages)
+    assert any("$ref #/paths/~1x/get/responses/200/schema points into a 2.0 structure" in m for m in messages)
+    assert doc.get("api:endpoints/GET ~1x/parameters/query/ids") is not None
 
 
 
