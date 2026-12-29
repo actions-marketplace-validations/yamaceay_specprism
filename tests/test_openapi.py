@@ -663,3 +663,26 @@ def test_refs_into_a_schema_point_at_its_node(tmp_path: Path) -> None:
     spec["components"]["schemas"]["Root"]["properties"] = {k: v for k, v in levels.items() if k >= "n10"}
     expanded = _doc(spec, OpenAPIConfig(rules=[{"match": "**", "expand_refs": True}]))
     assert expanded.get("api:schemas/Root/properties/n10/properties/l/properties/r").attrs == {"type": "string"}
+
+
+def test_ref_siblings_are_dropped_only_when_asked_and_ignored_by_the_version() -> None:
+    sibling = {"$ref": "#/components/schemas/Pet", "readOnly": True, "description": "the pet"}
+    spec = _spec({"Pet": {"type": "object"}, "Owner": {"type": "object", "properties": {"pet": sibling}}})
+    drop = OpenAPIConfig(rules=[{"match": "**", "drop_ref_siblings": True}])
+    pet = "api:schemas/Owner/properties/pet"
+    assert _doc(spec).get(pet).attrs == {"ref": "api:schemas/Pet", "readOnly": True, "doc": "the pet"}
+    assert _doc(spec, drop).get(pet).attrs["readOnly"] is True          # 3.1 allows siblings
+    for version in ({"openapi": "3.0.3"}, {"swagger": "2.0"}):
+        old = {**{k: v for k, v in spec.items() if k != "openapi"}, **version}
+        assert _doc(old).get(pet).attrs["readOnly"] is True              # kept by default
+        assert _doc(old, drop).get(pet).attrs == {"ref": "api:schemas/Pet"}
+    # also where allOf members are read through their refs to be merged
+    spec["components"]["schemas"]["Owner"] = {"allOf": [{**sibling, "$ref": "#/components/schemas/Pet"},
+                                                        {"type": "object", "properties": {"a": {"type": "string"}}}]}
+    flat = OpenAPIConfig(rules=[{"match": "**", "drop_ref_siblings": True, "flatten_allof": True,
+                                 "expand_refs": True}])
+    old = {**{k: v for k, v in spec.items() if k != "openapi"}, "openapi": "3.0.3"}
+    assert "readOnly" not in _doc(old, flat).get("api:schemas/Owner").attrs
+    assert _doc(old, flat.model_copy(update={"rules": [
+        r.model_copy(update={"drop_ref_siblings": False}) for r in flat.rules]})).get(
+        "api:schemas/Owner").attrs["readOnly"] is True
