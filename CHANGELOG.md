@@ -7,6 +7,11 @@ while the version is 0.x, minor versions may change formats.
 
 ### Added
 
+- A repository with one spec at its root (`openapi.yaml`, `openapi.yml`,
+  `openapi.json`, `swagger.yaml`, `swagger.yml` or `swagger.json`) needs no
+  `specprism.yaml`:
+  `check --base origin/main` reads it as `api`, and `knowhow/` as know-how
+  if it exists, and says so. With two such files it asks for a project file.
 - `specprism init --export CMD --output FILE` sets up any framework that
   writes its OpenAPI or Swagger 2.0 document with a command (Spring with
   springdoc, ASP.NET Core, NestJS, Django, Litestar, Go's swag, Rust's
