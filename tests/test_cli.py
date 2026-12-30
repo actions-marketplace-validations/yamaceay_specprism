@@ -346,6 +346,13 @@ def test_init_options_are_checked(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "exclude each other" in fail("init", "--fastapi", "app.main:app", "--export", "x", "--output", "y")
 
 
+def test_a_missing_file_says_so_plainly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert fail("check", "old.yaml", "new.yaml") == "error: no such file: old.yaml\n"   # relative, not resolved
+    (tmp_path / "specs").mkdir()
+    assert fail("extract", "--config", "specs") == "error: is a directory, not a file: specs\n"
+
+
 def test_version() -> None:
     assert run("--version").startswith("specprism 0.")
 
