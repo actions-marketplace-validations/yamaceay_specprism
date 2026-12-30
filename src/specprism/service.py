@@ -4,8 +4,21 @@ service.py  -  specprism's operations as a typed API: what the CLI and the MCP s
 Inputs are the CLI's: spec files (an implicit project with one OpenAPI source
 in namespace ``api``), or a project file (default ``./specprism.yaml``) plus
 revisions.  A revision is a git revision, a directory or a stored baseline
-(the output of ``extract``); ``None`` is the working tree.  Relative paths
-are relative to the current directory.
+(the output of ``extract``); ``None`` is the working tree.  In a comparison,
+either spec can name a file at a git revision with ``REV:PATH``.  Relative
+paths are relative to the current directory.
+
+``export`` (``--export``) is a shell command that writes generated sources,
+such as a FastAPI app's OpenAPI document.  It runs in the project directory
+of the working tree and, for a git revision, of a temporary checkout of it,
+which is then read as a directory.  A base revision without the project
+file predates the setup, so nothing there can be exported: the change that
+adds the setup is checked for drift only, with a warning (ADR 0011).  It
+runs only when a caller passes it: never from a project file, and never
+from the MCP server.  It runs in the
+caller's environment: ``uvx`` puts specprism's own throwaway environment
+first on ``PATH``, so that entry is dropped (:func:`export_env`), and
+``python`` in the command is the project's.
 
 The functions return values and raise one of :data:`ERRORS` for bad input,
 with a message meant for people (:func:`message`).  They never print or exit;
@@ -15,7 +28,14 @@ warnings go through :mod:`warnings`.  ``check`` is :func:`evaluate` with
 
 from __future__ import annotations
 
+import os
+import re
+import subprocess
+import sys
+import sysconfig
 import warnings
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -26,7 +46,7 @@ from .core.compare import DiffRule, RenameSettings
 from .core.config import FILENAME, Project, Source
 from .core.diff import Change
 from .core.diff import diff as structural_diff
-from .core.gitio import Files, classify, files_at
+from .core.gitio import Files, GitFiles, checkout, classify, files_at, is_revision
 from .core.ir import Document, Node
 from .core.knowhow import Issue, Knowhow, KnownChange, drift, entry_ids, lint, stale
 from .core.policy import Policy, Verdict, judge
@@ -39,8 +59,20 @@ from .extractors.pyrules.model import lint as rules_lint_warnings
 ERRORS = (ValueError, OSError, SyntaxError, yaml.YAMLError)
 
 
+def _shown(name: str) -> str:
+    """*name* relative to the working directory when it is inside it: paths are resolved before opening."""
+    try:
+        return Path(name).resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return str(name)
+
+
 def message(e: Exception) -> str:
-    """The error text without pydantic's documentation links."""
+    """The error text without pydantic's documentation links, or Python's errno prefix."""
+    if isinstance(e, FileNotFoundError) and e.filename:
+        return f"no such file: {_shown(e.filename)}"
+    if isinstance(e, IsADirectoryError) and e.filename:
+        return f"is a directory, not a file: {_shown(e.filename)}"
     return "\n".join(line for line in str(e).splitlines()
                      if not line.strip().startswith("For further information"))
 
@@ -71,16 +103,36 @@ class Tuning:
 # Loading
 # ---------------------------------------------------------------------------
 
+SPEC_NAMES = ("openapi.yaml", "openapi.yml", "openapi.json", "swagger.yaml", "swagger.yml", "swagger.json")
+
+
 def project(config: Path | None, *, required: bool) -> Project | None:
     path = config or Path(FILENAME)
     if config or path.exists():
         return Project.load(path)
     if required:
-        raise ValueError(f"no {FILENAME} here: pass spec files, or --config")
+        return detected()
     return None
 
 
-def implicit(spec: Path) -> Project:
+def detected() -> Project:
+    """The project of a directory with no project file but one spec in it (openapi.yaml, ...).
+
+    A standard setup needs no configuration: the spec is read as ``api``, and
+    ``knowhow/``, if there is one, is the know-how.
+    """
+    found = [name for name in SPEC_NAMES if Path(name).is_file()]
+    if len(found) != 1:
+        also = f" (found {' and '.join(found)})" if found else ""
+        raise ValueError(f"no {FILENAME} here{also}: pass spec files, run 'specprism init', or --config")
+    knowhow = "knowhow/" if Path("knowhow").is_dir() else None
+    warnings.warn(f"no {FILENAME}: reading {found[0]} as the spec"
+                  + (" and knowhow/ as know-how" if knowhow else "")
+                  + "; 'specprism init' writes a project file to change that", stacklevel=2)
+    return Project(sources=[Source(namespace="api", extractor="openapi", path=found[0])], knowhow=knowhow)
+
+
+def implicit(spec: Path | str) -> Project:
     """The project behind a bare spec file: one OpenAPI source in namespace ``api``."""
     return Project(sources=[Source(namespace="api", extractor="openapi", path=str(spec))])
 
@@ -124,25 +176,105 @@ class Pair:
     project: Project                     # whose settings apply
 
 
+def _read_spec(spec: Path, tuning: Tuning) -> tuple[Document, str, Project]:
+    """A spec argument, its report label and its implicit project. Literal files take precedence."""
+    name = spec.as_posix()
+    rev, _, path = name.partition(":")
+    if rev and path and not re.match(r"[A-Za-z]:[\\/]", name) and not spec.is_file():
+        project = tuning.apply(implicit(path))
+        return build(project, GitFiles(project.root, rev)), name, project
+    project = tuning.apply(implicit(spec))
+    return load(project, None), str(spec), project
+
+
 def pair(specs: list[Path] | None, base: str | None, head: str | None, config: Path | None,
-         tuning: Tuning = Tuning(), *, single: bool = False) -> Pair:
+         tuning: Tuning = Tuning(), *, single: bool = False, export: str | None = None) -> Pair:
     """A and B, their labels, and the project whose settings apply.
 
-    With *single*, one spec file or a missing ``base`` gives A = B.
+    With *single*, one spec file or a missing ``base`` gives A = B.  *export* runs first (see above).
     """
     if specs:
-        if len(specs) not in ((1, 2) if single else (2,)) or base or head:
-            raise ValueError(f"pass {'one or ' * single}two spec files, or --base/--head with a project")
-        projects = [tuning.apply(implicit(s)) for s in specs]
-        docs = [load(p, None) for p in projects]
-        return Pair(docs[0], docs[-1], (str(specs[0]), str(specs[-1])), projects[-1])
+        if len(specs) not in ((1, 2) if single else (2,)) or base or head or export:
+            raise ValueError(f"pass {'one or ' * single}two spec files, or --base/--head (and --export) "
+                             "with a project")
+        sides = [_read_spec(s, tuning) for s in specs]
+        a, label_a, _ = sides[0]
+        b, label_b, settings = sides[-1]
+        return Pair(a, b, (label_a, label_b), settings)
     found = project(config, required=True)
     assert found is not None
     if base is None and not single:
         raise ValueError("--base is required with a project")
+    file = config or Path(FILENAME)
+    if export and base is not None and file.is_file() and not _set_up_at(file, base):
+        warnings.warn(f"{base} has no {file.name} yet: checking drift only; breaking changes are checked "
+                      "once this setup is merged", stacklevel=2)
+        base = None
     found = tuning.apply(found)
-    b, label = load(found, head), head or "working tree"
-    return Pair(b if base is None else load(found, base), b, (base or label, label), found)
+    label = head or "working tree"
+    with _exported(found.root, export, head, *([base] if base is not None else [])) as (h, *bs):
+        b = load(found, h)
+        return Pair(load(found, bs[0]) if bs else b, b, (base or label, label), found)
+
+
+def _set_up_at(file: Path, rev: str) -> bool:
+    """Whether *rev*, if it is an existing git revision, has the project *file*: other refs fail later,
+    where they are read."""
+    root = file.resolve().parent
+    if classify(root, rev) != "revision" or not is_revision(root, rev):
+        return True
+    try:
+        GitFiles(root, rev).read(file.name)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@contextmanager
+def _exported(root: Path, command: str | None, *revs: str | None) -> Iterator[list[str | None]]:
+    """*revs* after running *command* in each: the working tree stays None, a git revision becomes
+    the directory of a temporary checkout of it."""
+    if not command:
+        yield list(revs)
+        return
+    with ExitStack() as stack:
+        out: list[str | None] = []
+        for rev in revs:
+            if rev is not None and classify(root, rev) != "revision":
+                raise ValueError(f"--export needs the working tree or a git revision, not {rev!r}")
+            where = root if rev is None else stack.enter_context(checkout(root, rev))
+            run = subprocess.run(command, shell=True, cwd=where, capture_output=True, encoding="utf-8",
+                                 env=export_env(dict(os.environ), *_own_env()))
+            if run.returncode:
+                tail = "\n".join((run.stderr or run.stdout).strip().splitlines()[-5:])
+                raise ValueError(f"--export at {rev or 'the working tree'}: {command!r} exited with "
+                                 f"{run.returncode}" + (f":\n{tail}" if tail else ""))
+            out.append(None if rev is None else str(where))
+        yield out
+
+
+def _own_env() -> tuple[str, str]:
+    """specprism's own environment: its scripts directory and its prefix."""
+    return sysconfig.get_path("scripts"), sys.prefix
+
+
+def export_env(environ: dict[str, str], scripts: str, prefix: str) -> dict[str, str]:
+    """*environ* for an export command.
+
+    ``uvx`` runs specprism in a throwaway tool environment and puts its scripts
+    first on PATH, so ``python`` in the command would lack the project's
+    packages.  Such an environment is a venv that uv marks ``relocatable = true``
+    (a venv from ``uv venv`` is not); its scripts leave PATH unless the caller
+    activated it.  Any other setup (a venv, a plain or conda Python, a Docker
+    image) runs the command with PATH as it is.
+    """
+    cfg = Path(prefix) / "pyvenv.cfg"
+    tool = cfg.is_file() and re.search(r"(?m)^relocatable\s*=\s*true\s*$", cfg.read_text(encoding="utf-8"))
+    if not tool or Path(environ.get("VIRTUAL_ENV") or os.devnull).resolve() == Path(prefix).resolve():
+        return environ
+    own = Path(scripts).resolve()
+    path = [p for p in environ.get("PATH", "").split(os.pathsep) if not p or Path(p).resolve() != own]
+    return environ | {"PATH": os.pathsep.join(path)}
 
 
 def _knowhow_paths(paths: list[Path] | None, project: Project | None) -> list[Path]:
@@ -221,11 +353,11 @@ class Judged:
 
 def evaluate(specs: list[Path] | None = None, base: str | None = None, head: str | None = None,
              config: Path | None = None, knowhow: list[Path] | None = None, policy: Path | None = None,
-             tuning: Tuning = Tuning(), *, check: bool = False) -> Judged:
+             tuning: Tuning = Tuning(), *, check: bool = False, export: str | None = None) -> Judged:
     """Diff A and B (plus drift with *check*) and judge the changes with know-how and policy.
 
-    With *check*, one spec file or a missing *base* checks one revision."""
-    p = pair(specs, base, head, config, tuning, single=check)
+    With *check*, one spec file or a missing *base* checks one revision.  *export*: see above."""
+    p = pair(specs, base, head, config, tuning, single=check, export=export)
     kh = _active(load_knowhow(knowhow, p.project), knowhow, p.project, base)
     options = p.project.diff.resolve()
     changes = structural_diff(p.a, p.b, options) + (drift(kh, p.b, options) if check else [])

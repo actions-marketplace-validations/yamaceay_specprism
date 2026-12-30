@@ -53,7 +53,27 @@ Without know-how, `check` exits 1: four breaking changes are unexplained.
 With `examples/payments.knowhow.yaml` every breaking change is explained and it
 exits 0.
 
+For `check` and `diff`, either spec can be a file at a git revision.
+Write `REV:PATH` with the path relative to the current directory. You can
+compare your edits with the last commit or read both specs from git
+without a project file.
+
+```bash
+specprism check HEAD:examples/payments_v1.yaml examples/payments_v1.yaml
+specprism diff HEAD:examples/payments_v1.yaml HEAD:examples/payments_v2.yaml
+```
+
+An existing file with a colon in its name takes precedence. Windows paths
+such as `C:/specs/openapi.yaml` and `C:\specs\openapi.yaml` always refer to files on disk.
+
 ## 3. Projects and git revisions
+
+A repository with one spec at its root, named `openapi.yaml`, `openapi.yml`,
+`openapi.json`, `swagger.yaml`, `swagger.yml` or `swagger.json`, needs no
+setup: with no project file, specprism reads that spec as `api` and
+`knowhow/`, if it exists, as know-how, and says so in a warning
+([ADR 0010](docs/adr/0010-a-root-spec-is-a-project.md)). With two such
+files, or for anything else, write a project file.
 
 A `specprism.yaml` at the repository root lists the sources. `specprism init`
 writes a starter file to edit:
@@ -88,6 +108,21 @@ same layout, or a stored baseline (below). `--head` defaults to the working
 tree. If a name is both a path and a git revision, specprism stops and asks
 you to choose: `./name` for the path, `name^{commit}` for the revision. Know-how, policy and pyrules rule files are read from the working tree:
 they describe the change, or how to look at the code, not either side of it.
+
+**Generated sources.** Some sources exist only after a command runs, such
+as a FastAPI app's OpenAPI export, which is not committed. `--export`
+runs that command before reading. It runs in the working tree and, for a
+git `--base` or `--head`, in a temporary checkout of that revision, which is
+removed afterwards:
+
+```bash
+specprism check --base origin/main --export "python scripts/export_openapi.py"
+```
+
+The command runs only when it is passed: never from `specprism.yaml`, and
+never from the MCP server. It runs in the project directory with your
+environment, so the app's dependencies must be installed. A command that
+fails stops the check (exit code 2) and shows the last lines of its output.
 
 **Stored baseline.** Where CI cannot reach the base revision, commit the
 extracted tree and compare against it:
@@ -131,6 +166,23 @@ api:schemas/*/properties/internal_*
 
 ## 5. The OpenAPI extractor
 
+It reads OpenAPI 3.0 and 3.1, and Swagger 2.0. A 2.0 spec is converted to its
+OpenAPI 3.0 equivalent in memory first, so it gets the same tree, selectors
+and policy: a body parameter becomes `request`, `definitions` become
+`schemas`, and so on. The `api` node keeps `swagger: "2.0"` as an attr, so a
+spec migrated from 2.0 to 3.0 diffs as only what the migration changed.
+Parts with no 3.0 equivalent (`collectionFormat: tsv`, a `$ref` deep into a
+2.0 path) are warned about with their file and line. Where neither the
+operation nor the document gives `consumes` or `produces`, `application/json`
+is assumed. 2.0 names no default, and swagger2openapi uses `*/*`, so a
+migration made with it shows that one media type change. A parameter's
+`x-example` becomes its `example`.
+
+Attrs at the value OpenAPI gives them when absent are left out, so writing a
+default out is not a change: `required: false`, `nullable: false`, and a
+parameter's `style: form, explode: true` in a query (`style: simple` in a
+path or header).
+
 ```
 api                                     openapi.api        info.*, openapi, servers, security
   schemas/<Name>                        openapi.schema
@@ -149,7 +201,10 @@ api                                     openapi.api        info.*, openapi, serv
 
 - **References.** A `$ref` to `#/components/...` becomes `ref: api:schemas/Money`
   and the component is emitted once, so a change to a shared schema is
-  reported once.
+  reported once. A `$ref` into a schema works the same way:
+  `#/components/schemas/Pet/properties/name` becomes
+  `ref: api:schemas/Pet/properties/name`. `expand_refs` copies both kinds
+  where they are used (ADR 0008).
 - **Specs split across files.** `$ref: ./schemas/Pet.yaml` and
   `$ref: ../common/Error.yaml#/Error` are read relative to the file they are
   in, from the same revision as the spec, and their content is inlined there.
@@ -173,6 +228,7 @@ Configurable clean-up, as a profile plus scoped rules (last match wins):
 | `invert_not`    |        | ✓                  | ✓       |
 | `flatten_allof` |        |                    | ✓       |
 | `expand_refs`   |        |                    |         |
+| `drop_ref_siblings` |    |                    |         |
 
 ```yaml
 sources:
@@ -184,6 +240,13 @@ sources:
       - match: "api:endpoints/**"   # inline components under endpoints only
         expand_refs: true
 ```
+
+`drop_ref_siblings` drops the keys next to a `$ref` in a Swagger 2.0 or
+OpenAPI 3.0 spec, which those versions say are ignored. 3.1 allows them, so
+it keeps them. The switch is off in every profile. Code generators such as
+AutoRest read `readOnly` or `description` next to a `$ref`, and converters
+such as swagger2openapi drop them, so by default a migration shows what was
+lost. Turn it on to compare only what the version itself defines.
 
 On the command line, `--expand-refs` and `--flatten-allof` add a
 `match: "**"` rule to every OpenAPI source (two spec files are an implicit
@@ -336,7 +399,7 @@ entries:
 | `known_change` | `match`, `ops`, `versions`, `reason` | marks matching changes *explained*                    |
 | `suppress`     | `match`, `reason`            | marks matching changes *suppressed* (out of the gate)         |
 | `equivalence`  | `a`, `b`, `reason`           | explains `removed` under `a`, `added` under `b`, renames a→b  |
-| `equivalence` with `map` / `compare` | `a`, `b`, `map`, `pair_by`, `compare`, `type_map`, `require` | drift check within one revision (below) |
+| `equivalence` with `map` / `compare` | `a`, `b`, `map`, `pair_by`, `compare`, `type_map`, `require`, `mirrors` | drift check within one revision (below) |
 | `expect`       | `selector`, `exists`         | fails the check unless the node exists (or not) in B          |
 
 For each change: any `suppress` wins, then any `known_change` / `equivalence`,
@@ -372,6 +435,55 @@ components.
 
 An `equivalence` with `map` or `compare` says that two nodes of **one
 revision** must agree, e.g. an OpenAPI schema and the model behind it.
+
+**FastAPI in one command.** A FastAPI app produces its own OpenAPI
+document (`app.openapi()`), so the code's side is that export:
+
+```bash
+specprism init --fastapi app.main:app --spec openapi.yaml
+specprism check --export "python scripts/export_openapi.py"
+```
+
+`init --fastapi` writes three files:
+- `scripts/export_openapi.py` writes `build/openapi.json` from the app.
+  Keep `build/` out of git.
+- `specprism.yaml` reads the committed spec as `api` and the export as
+  `impl`.
+- `knowhow/drift.knowhow.yaml` says the two must agree. It reports an
+  endpoint, parameter, status code, schema or property on one side only,
+  and a type, `required` flag or constraint that differs. Its
+  `mirrors: a` makes a change that repeats in the export show once, and
+  one `known_change` on `api` explains both.
+
+Without `--spec`, there is no committed spec: the export is `api`, and
+`check --base origin/main --export ...` reports breaking changes in the spec
+the code produces. Both are ordinary project and know-how files, so edit
+them like any other.
+
+Until these files are on main, there is nothing at the base to export:
+`check --base origin/main --export ...` warns, checks drift only, and exits
+by that. So the pull request that adds them can pass, and later ones are
+checked against main (ADR 0011). The CI setup is in
+[docs/ci.md](docs/ci.md#github-actions).
+
+**Any framework with an export command.** Spring, ASP.NET Core, NestJS,
+Django, Litestar, Go's swag, Rust's utoipa and TypeSpec all write their
+OpenAPI (or Swagger 2.0) document with a command. Give `init` that command
+and the file it writes:
+
+```bash
+specprism init --export "./gradlew generateOpenApiDocs" --output build/openapi.json --spec openapi.yaml
+specprism check --export "./gradlew generateOpenApiDocs"
+```
+
+This writes the same project and drift checks as `--fastapi` (their ids
+start with `export-`), but no script: the command is your own. It appears
+only in a comment in `specprism.yaml`, which never names a command, so
+`check` needs `--export` each time. The command for each framework is in
+[Any framework](docs/frameworks.md).
+
+The rest of this section builds such checks by hand, for other frameworks
+and for models that are read on their own.
 
 **The code's side, from its own export.** Most frameworks export their
 models as JSON Schema or OpenAPI, and that export knows inheritance,
@@ -476,6 +588,19 @@ through the schema it points to.
 A drift check does not explain changes between revisions. To accept a
 finding, use know-how as for any change (`suppress` or `known_change` on the
 `b` selector), or change its severity in the policy.
+
+**`mirrors: a`.** `b`'s changes that exactly repeat a linked `a` change take
+its verdict and are shown once. When both sides are read the same way (a
+committed spec and the code's export of it), the same change turns up under
+`api` and under `impl`, against `--base`; with `mirrors: a`, a
+`known_change` on the `api` selector explains both, and the report shows
+one line, `also in impl`. A change and a drift finding at the same node
+(the code changed, the spec not yet) show as one `modified · drift` line.
+"Exactly" means the same op, attr, old and new value at the linked node; a
+change only in the code, such as a parameter's `type` that the drift check
+does not compare, is still reported on its own. `json` and SARIF keep one
+record per finding, with `same_as` on the copy. `knowhow lint` suggests
+the option where it applies (ADR 0012).
 
 `type` goes through the **type map**. Each side is spelled `type` or
 `type/format`, or by the name its `ref` points to, or as the union of its
@@ -592,14 +717,25 @@ The `pyrules` built-ins are described in section 6.
 
 `--format`: `text` (unified YAML diff, the default for `diff`, followed by
 drift findings and violated expectations), `changes`
-(YAML), `json`, `md` (the default for `check`, made for PR comments), and
-`sarif` for code scanning. `md` puts repeated findings on one line with a
+(YAML), `json`, `md` (made for PR comments), `plain` (the same for a
+terminal), and `sarif` for code scanning. Without `--format`, `check`
+writes `plain` to a terminal and `md` to a file or a pipe (ADR 0013). In
+both, a finding's marker says what it does to the check: ❌ (`✗`)
+unexplained and failing, ⚠️ (`!`) or ℹ️ (`·`) unexplained at a severity
+that does not fail, ✅ (`✓`) explained, 🔇 (`-`) suppressed. `md` puts repeated findings on one line with a
 count and three examples (the same edit, such as `maximum: null → 100` on 97
 parameters, or a node of the same name removed in many places); `changes`,
 `json` and `sarif` keep one record per change. In SARIF each change is located at its node in B
 (YAML sources record line numbers; `extract --with-source` shows them), and
 explained or suppressed changes carry a suppression with the know-how reason.
 Suppressed changes are hidden unless `--show-suppressed`.
+
+A copy under `mirrors: a` (section 8) carries `same_as` in `changes` and
+`json`, and in SARIF under `properties`: `{selector: ...}` names the
+finding it repeats, and `drift: <entry id>` is added when that is a drift
+finding. The selector is enough to find it, because a copy has the same
+`op`, `attr`, `old` and `new` as its original by definition. The original
+is one of the records, unless it is suppressed and hidden.
 
 | code | meaning                                                                 |
 |------|-------------------------------------------------------------------------|

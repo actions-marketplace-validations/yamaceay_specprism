@@ -39,6 +39,7 @@ nav:
   - Guides:
       - Examples: examples.md
       - Tutorial: tutorial.md
+      - Any framework: frameworks.md
       - CI: ci.md
       - Use it from your AI tool: mcp.md
   - Case studies:
@@ -48,6 +49,8 @@ nav:
       - GitHub: case-studies/github.md
       - APIs.guru: case-studies/apisguru.md
       - specprism and oasdiff: case-studies/oasdiff.md
+      - swagger2openapi: case-studies/swagger2openapi.md
+      - FastAPI drift: case-studies/fastapi-drift.md
       - Hard cases: case-studies/hard-cases.md
   - Design:
       - Architecture and extending: architecture.md
@@ -60,6 +63,14 @@ nav:
           - 0005 Derived attrs: adr/0005-derived-attrs.md
           - 0006 AI through MCP: adr/0006-ai-integration-through-mcp.md
           - 0007 Readers: adr/0007-readers.md
+          - 0008 Refs into a schema: adr/0008-refs-into-a-schema.md
+          - 0009 Export commands: adr/0009-export-commands.md
+          - 0010 A root spec is a project: adr/0010-a-root-spec-is-a-project.md
+          - 0011 The PR that adds the setup: adr/0011-the-pr-that-adds-the-setup.md
+          - 0012 Mirrored changes: adr/0012-mirrored-changes.md
+          - 0013 Plain text in a terminal: adr/0013-plain-text-in-a-terminal.md
+          - 0014 Formats freeze at 1.0: adr/0014-formats-freeze-at-1-0.md
+          - 0015 Specs at git revisions: adr/0015-rev-path-specs.md
   - Project:
       - Changelog: changelog.md
       - Contributing: contributing.md

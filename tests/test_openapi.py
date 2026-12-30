@@ -24,6 +24,7 @@ from specprism.core.diff import diff
 from specprism.core.gitio import DirFiles, Files, GitFiles
 from specprism.core.ir import Document
 from specprism.core.serialize import dump, dump_obj
+from specprism.extractors import swagger2
 from specprism.extractors.openapi import OpenAPI, OpenAPIConfig, UsageRule, extract, extract_file, load_spec
 
 ROOT = Path(__file__).parent.parent
@@ -317,9 +318,92 @@ def test_load_json_and_reject_non_openapi(tmp_path: Path) -> None:
     (tmp_path / "s.json").write_text(json.dumps(spec))
     assert extract_file(tmp_path / "s.json").get("api:schemas/S").attrs["minimum"] == 1e5
 
-    (tmp_path / "old.yaml").write_text("swagger: '2.0'\n")
-    with pytest.raises(ValueError, match="Swagger 2.0 is not supported: convert it to OpenAPI 3"):
-        load_spec(tmp_path / "old.yaml")
+    (tmp_path / "other.yaml").write_text("asyncapi: 3.0.0\n")
+    with pytest.raises(ValueError, match="not an OpenAPI 3.x or Swagger 2.0 document"):
+        load_spec(tmp_path / "other.yaml")
+
+
+SWAGGER = ROOT / "tests" / "swagger2"
+
+
+def test_swagger_2_extracts_like_its_openapi_3_version() -> None:
+    v2, v3 = extract_file(SWAGGER / "petstore_v2.yaml"), extract_file(SWAGGER / "petstore_v3.yaml")
+    assert v2.get("api").attrs.pop("swagger") == "2.0" and v3.get("api").attrs.pop("openapi") == "3.0.3"
+    assert diff(v2, v3) == []
+    assert len(list(v2.walk())) > 80                     # every part listed in the converter took part
+
+
+def test_swagger_2_shared_body_takes_the_operations_media_types(tmp_path: Path) -> None:
+    (tmp_path / "s.yaml").write_text("""swagger: "2.0"
+info: {title: t, version: "1"}
+parameters:
+  pet: {name: pet, in: body, schema: {type: object}}
+paths:
+  /json: {post: {parameters: [{$ref: "#/parameters/pet"}], responses: {"200": {description: ok}}}}
+  /xml:
+    post:
+      consumes: [application/xml]
+      parameters: [{$ref: "#/parameters/pet"}]
+      responses: {"200": {description: ok}}
+""")
+    doc = extract_file(tmp_path / "s.yaml")
+    assert doc.get("api:endpoints/POST ~1json/request").attrs["ref"] == "api:requestBodies/pet"
+    assert doc.get("api:endpoints/POST ~1xml/request/content/application~1xml/schema") is not None
+    assert doc.get("api:requestBodies/pet/content/application~1json/schema") is not None
+
+
+def test_swagger_2_literal_data_stays_as_written() -> None:
+    data = {"name": "a.txt", "type": "file", "x-nullable": True, "$ref": "#/definitions/Pet"}
+    s = {"type": "object", "example": data, "default": data, "enum": [data], "x-meta": data,
+         "properties": {"f": {"type": "file", "example": data}}}
+    out = swagger2.convert({"swagger": "2.0", "definitions": {"S": s}})["components"]["schemas"]["S"]
+    assert out["example"] == out["default"] == out["enum"][0] == out["x-meta"] == data
+    assert out["properties"]["f"] == {"type": "string", "format": "binary", "example": data}
+
+
+def test_swagger_2_nodes_point_into_the_2_0_file() -> None:
+    doc, lines = extract_file(SWAGGER / "petstore_v2.yaml"), (SWAGGER / "petstore_v2.yaml").read_text().splitlines()
+    for sel, needle in [("api:schemas/Pet", "Pet:"), ("api:endpoints/POST ~1pets~1{id}~1photo", "post:"),
+                        ("api:endpoints/GET ~1pets/responses/200", '"200":')]:
+        src = doc.get(sel).source
+        assert src.file.endswith("petstore_v2.yaml")
+        assert needle in lines[src.line - 2] + lines[src.line - 1]   # key line or first body line
+
+
+def test_swagger_2_without_an_equivalent_is_warned(tmp_path: Path) -> None:
+    (tmp_path / "s.yaml").write_text("""swagger: "2.0"
+info: {title: t, version: "1"}
+paths:
+  /x:
+    get:
+      schemes: [http]
+      parameters:
+        - {name: ids, in: query, type: array, items: {type: string}, collectionFormat: tsv}
+        - {name: tags, in: formData, type: array, items: {type: string}, collectionFormat: tsv}
+      responses:
+        "200":
+          description: ok
+          schema: {type: object}
+          headers: {X-Ids: {type: array, items: {type: string}, collectionFormat: pipes}}
+          examples: {text/csv: "a,b"}
+  /y:
+    get:
+      responses:
+        "200": {description: ok, schema: {$ref: "#/paths/~1x/get/responses/200/schema"}}
+securityDefinitions:
+  o: {type: oauth2, flow: device, tokenUrl: https://example.com/token, scopes: {}}
+""")
+    with pytest.warns(UserWarning) as caught:
+        doc = extract_file(tmp_path / "s.yaml")
+    messages = [str(w.message) for w in caught]
+    assert any("s.yaml:8: Swagger 2.0 collectionFormat tsv in query has no OpenAPI 3" in m for m in messages)
+    assert any("s.yaml:9: Swagger 2.0 collectionFormat tsv in formData has no OpenAPI 3" in m for m in messages)
+    assert any("Swagger 2.0 schemes ['http'] without a host has no OpenAPI 3 equivalent" in m for m in messages)
+    assert any("collectionFormat pipes in a header has no OpenAPI 3 equivalent" in m for m in messages)
+    assert any("examples for text/csv, not a media type the response has: dropped" in m for m in messages)
+    assert any("oauth2 flow 'device' is unknown: read as implicit" in m for m in messages)
+    assert any("$ref #/paths/~1x/get/responses/200/schema points into a 2.0 structure" in m for m in messages)
+    assert doc.get("api:endpoints/GET ~1x/parameters/query/ids") is not None
 
 
 
@@ -525,3 +609,80 @@ def test_a_spec_outside_the_reader_root_follows_refs_inside_its_own_directory(tm
     with pytest.warns(UserWarning, match="outside the project"):        # absolute path: api/ is the boundary
         doc = extract_file(root / "api/openapi.yaml")
     assert doc.get("api:schemas/Pet/properties/owner").attrs["type"] == "string"
+
+
+def test_parameter_and_header_defaults_read_as_absent(tmp_path: Path) -> None:
+    def spec(query: str, path: str, header: str) -> Path:
+        f = tmp_path / f"s{len(list(tmp_path.iterdir()))}.yaml"
+        f.write_text(f"""openapi: 3.0.3
+info: {{title: t, version: "1"}}
+paths:
+  /x/{{id}}:
+    get:
+      parameters:
+        - {{name: ids, in: query, schema: {{type: array}}{query}}}
+        - {{name: id, in: path, required: true, schema: {{type: string}}{path}}}
+      responses:
+        "200":
+          description: ok
+          headers: {{X-Ids: {{schema: {{type: array}}{header}}}}}
+""")
+        return f
+
+    plain = extract_file(spec("", "", ""))
+    written = extract_file(spec(", style: form, explode: true", ", style: simple, explode: false",
+                                ", style: simple, explode: false"))
+    assert diff(plain, written) == []
+    other = extract_file(spec(", explode: false", ", style: label", ", explode: true"))
+    params = "api:endpoints/GET ~1x~1{id}/parameters"
+    assert other.get(f"{params}/query/ids").attrs["explode"] is False
+    assert other.get(f"{params}/path/id").attrs["style"] == "label"
+    assert other.get("api:endpoints/GET ~1x~1{id}/responses/200/headers/x-ids").attrs["explode"] is True
+
+
+def test_refs_into_a_schema_point_at_its_node(tmp_path: Path) -> None:
+    # each level holds two refs into the next: copied in place, 2**12 copies
+    deep = "#/components/schemas/Root/properties"
+    levels = {f"n{i}": {"type": "object", "properties": {"l": {"$ref": f"{deep}/n{i + 1}"},
+                                                         "r": {"$ref": f"{deep}/n{i + 1}"}}}
+              for i in range(12)} | {"n12": {"type": "string"}}
+    spec = {"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {},
+            "components": {"schemas": {"Root": {"type": "object", "properties": levels},
+                                       "Alt": {"allOf": [{"title": "Base", "type": "object"}],
+                                               "properties": {"p": {"$ref": "#/components/schemas/Alt/allOf/0"}}},
+                                       "Or": {"oneOf": [{"type": "null"}, {"enum": ["a"]}, {"enum": ["b"]}],
+                                              "properties": {"q": {"$ref": "#/components/schemas/Or/oneOf/1"}}}}}}
+    (tmp_path / "s.yaml").write_text(json.dumps(spec))
+    doc = extract_file(tmp_path / "s.yaml")
+    assert sum(1 for _ in doc.walk()) < 100
+    assert doc.get("api:schemas/Root/properties/n0/properties/l").attrs["ref"] == "api:schemas/Root/properties/n1"
+    # the one-member allOf is folded into Alt, so there is no node to point at
+    assert doc.get("api:schemas/Alt/properties/p").attrs["$ref"] == "#/components/schemas/Alt/allOf/0"
+    # a member named by its position, which the folded null member shifts, is copied
+    assert doc.get("api:schemas/Or/properties/q").attrs == {"enum": ["a"]}
+    spec["components"]["schemas"]["Root"]["properties"] = {k: v for k, v in levels.items() if k >= "n10"}
+    expanded = _doc(spec, OpenAPIConfig(rules=[{"match": "**", "expand_refs": True}]))
+    assert expanded.get("api:schemas/Root/properties/n10/properties/l/properties/r").attrs == {"type": "string"}
+
+
+def test_ref_siblings_are_dropped_only_when_asked_and_ignored_by_the_version() -> None:
+    sibling = {"$ref": "#/components/schemas/Pet", "readOnly": True, "description": "the pet"}
+    spec = _spec({"Pet": {"type": "object"}, "Owner": {"type": "object", "properties": {"pet": sibling}}})
+    drop = OpenAPIConfig(rules=[{"match": "**", "drop_ref_siblings": True}])
+    pet = "api:schemas/Owner/properties/pet"
+    assert _doc(spec).get(pet).attrs == {"ref": "api:schemas/Pet", "readOnly": True, "doc": "the pet"}
+    assert _doc(spec, drop).get(pet).attrs["readOnly"] is True          # 3.1 allows siblings
+    for version in ({"openapi": "3.0.3"}, {"swagger": "2.0"}):
+        old = {**{k: v for k, v in spec.items() if k != "openapi"}, **version}
+        assert _doc(old).get(pet).attrs["readOnly"] is True              # kept by default
+        assert _doc(old, drop).get(pet).attrs == {"ref": "api:schemas/Pet"}
+    # also where allOf members are read through their refs to be merged
+    spec["components"]["schemas"]["Owner"] = {"allOf": [{**sibling, "$ref": "#/components/schemas/Pet"},
+                                                        {"type": "object", "properties": {"a": {"type": "string"}}}]}
+    flat = OpenAPIConfig(rules=[{"match": "**", "drop_ref_siblings": True, "flatten_allof": True,
+                                 "expand_refs": True}])
+    old = {**{k: v for k, v in spec.items() if k != "openapi"}, "openapi": "3.0.3"}
+    assert "readOnly" not in _doc(old, flat).get("api:schemas/Owner").attrs
+    assert _doc(old, flat.model_copy(update={"rules": [
+        r.model_copy(update={"drop_ref_siblings": False}) for r in flat.rules]})).get(
+        "api:schemas/Owner").attrs["readOnly"] is True

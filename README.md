@@ -4,7 +4,7 @@
 
 **Know what changed in your API and code, why, and whether it may ship.**
 
-specprism reads your API specs (OpenAPI) and your code (Python) into one
+specprism reads your API specs (OpenAPI, Swagger 2.0) and your code into one
 tree, compares two versions of it, lets your team record *why* things
 changed, and fails CI only on breaking changes nobody has explained. It also
 checks that the spec and the code agree with each other.
@@ -42,19 +42,14 @@ and `knowhow lint` flags an explanation that matches no real change.
 
 | source | how |
 |---|---|
-| OpenAPI 3.0 / 3.1 | every path, operation, parameter, schema and `$ref` |
+| OpenAPI 3.0 / 3.1, Swagger 2.0 | every path, operation, parameter, schema and `$ref`; Swagger 2.0 is read as its OpenAPI 3.0 equivalent |
+| code in any framework | through the OpenAPI document the framework exports: FastAPI, Django, Litestar, Spring, ASP.NET Core, NestJS, Go's swag, Rust's utoipa ([Any framework](https://github.com/yamaceay/specprism/blob/main/docs/frameworks.md)) |
 | Python | statically (never imported), driven by rules; built-in presets for Pydantic, dataclasses and Typer |
 | JSON Schema | a schema or a bundle with `$defs`, such as the export of Pydantic, msgspec or marshmallow models |
 | a tree file | written by your own script, in any language (the format `specprism extract` writes) |
 
-Swagger 2.0 is not supported yet: convert it to OpenAPI 3 first (for example
-with [swagger2openapi](https://github.com/Mermade/oas-kit)). Reading it
-directly is [issue #54](https://github.com/yamaceay/specprism/issues/54);
-help is welcome.
-
-Other code languages (through tree-sitter), protobuf and SQL schemas are
-planned, not yet available. To compare code with its spec, the cheapest
-reader is usually the framework's own export; for code that no export or rule
+Code in other languages is read through its framework's export, which knows
+the code better than any parser of it would. For code that no export or rule
 describes, write the tree yourself or ship a plugin: see
 [Writing a reader](https://github.com/yamaceay/specprism/blob/main/docs/architecture.md#writing-a-reader).
 
@@ -73,25 +68,61 @@ on the wire, while rewrites that mean the same thing (`enum: [x]` as
 Inside one dated version of GitHub's 14 MB spec, where GitHub promises no
 breaking changes, its three breaking findings over 60 commits are all real
 slips ([case study](https://yamaceay.github.io/specprism/case-studies/github/)). Across the APIs.guru
-directory, 1,967 of 1,970 OpenAPI 3 specs from 701 providers load and diff
-cleanly, and all 295 version pairs check
+directory, 4,137 of 4,138 specs from 701 providers (OpenAPI 3 and Swagger
+2.0) load and diff cleanly, and all 1,480 version pairs check
 ([case study](https://yamaceay.github.io/specprism/case-studies/apisguru/)).
+Read against swagger2openapi's conversion, 487 of 500 Swagger 2.0 specs
+agree with no breaking finding when keys next to a `$ref` are ignored, as
+the version says; the other 13 differ for known reasons, such as the media
+type assumed when a spec names none
+([case study](https://yamaceay.github.io/specprism/case-studies/swagger2openapi/)).
+
+On four FastAPI projects that commit their generated spec, specprism ran
+each project's own export at 40 commits and compared it with the committed
+file: three stayed in sync throughout, and in the fourth it names the
+response field that was missing from the spec for 26 merges, while the
+project's own guard sat in a CI job that was already failing for another
+reason ([case study](https://yamaceay.github.io/specprism/case-studies/fastapi-drift/)).
 
 Six changes that other tools are on record getting wrong (false alarms on
 refactored `allOf`, an enum written as `const`, a missed new required field)
 are kept as tests, so specprism's verdict on each is pinned
 ([hard cases](https://yamaceay.github.io/specprism/case-studies/hard-cases/)).
 
-## Install
+## Quick start
 
-Python 3.11 or newer.
+In a repository with one spec at its root (`openapi.yaml`, `openapi.json`,
+`swagger.yaml`, ...), there is nothing to set up:
+
+```bash
+uvx specprism check --base origin/main   # your branch vs main: exit 1 on an unexplained breaking change
+```
+
+When the code produces the spec, one command sets up both checks, and one
+run does both: breaking changes in the spec the code produces since main, and
+drift from the committed spec (without `--base`, drift only):
+
+```bash
+uvx specprism init --fastapi app.main:app --spec openapi.yaml       # FastAPI
+uvx specprism check --base origin/main --export "python scripts/export_openapi.py"
+
+uvx specprism init --export "./gradlew generateOpenApiDocs" \
+    --output build/openapi.json --spec openapi.yaml                 # any other framework
+uvx specprism check --base origin/main --export "./gradlew generateOpenApiDocs"
+```
+
+Until the files `init` writes are on main, the check warns and checks drift
+only, so the pull request that adds them can pass. Once they are merged, the
+same command also checks breaking changes against main.
+
+`uvx` comes with [uv](https://docs.astral.sh/uv/). To keep specprism
+installed (Python 3.11 or newer):
 
 ```bash
 uv tool install specprism    # or: pipx install specprism
-specprism --help
 ```
 
-## Try it in two minutes
+## Try the examples
 
 ```bash
 git clone https://github.com/yamaceay/specprism && cd specprism && uv sync
@@ -111,11 +142,35 @@ More in [examples/README.md](https://github.com/yamaceay/specprism/blob/main/exa
 
 ## Use it in your repository
 
+A spec at the root needs no configuration (see [Quick start](#quick-start));
+know-how goes in `knowhow/`. For anything else, write a project file:
+
 ```bash
 specprism init                      # writes a starter specprism.yaml: list your sources
 specprism extract                   # look at the tree it builds
 specprism check --base origin/main  # your working tree vs main
 ```
+
+For a FastAPI app, one command sets up both checks: breaking changes in the
+spec the app produces, and drift between that and a committed spec:
+
+```bash
+specprism init --fastapi app.main:app --spec openapi.yaml
+specprism check --export "python scripts/export_openapi.py"                   # spec vs code
+specprism check --base origin/main --export "python scripts/export_openapi.py" # and vs main
+```
+
+Any other framework that writes its spec with a command (Spring, ASP.NET
+Core, NestJS, Django, Litestar, Go's swag, Rust's utoipa, TypeSpec) works
+the same way, with no reader for its language:
+
+```bash
+specprism init --export "./gradlew generateOpenApiDocs" --output build/openapi.json --spec openapi.yaml
+specprism check --export "./gradlew generateOpenApiDocs"
+```
+
+The export command for each framework is in
+[Any framework](https://github.com/yamaceay/specprism/blob/main/docs/frameworks.md).
 
 `specprism.yaml` says what to read:
 
@@ -148,7 +203,7 @@ entries:
 To run it on every pull request, add the GitHub Action after `actions/checkout`:
 
 ```yaml
-      - uses: yamaceay/specprism@v0.10.3
+      - uses: yamaceay/specprism@v0.15.0
 ```
 
 It compares the PR with its base branch, comments the report on the PR and fails on unexplained breaking changes.
@@ -158,7 +213,7 @@ Inputs, outputs and code scanning are in [docs/ci.md](https://github.com/yamacea
 
 | command | does |
 |---------|------|
-| `specprism init` | write a starter `specprism.yaml` |
+| `specprism init` | write a starter `specprism.yaml`; `--fastapi app.main:app` sets up a FastAPI app, `--export CMD --output FILE` any other framework |
 | `specprism extract` | print the tree; `-o baseline.yaml` stores it as a baseline |
 | `specprism show SELECTOR` | print one node |
 | `specprism diff --base REV` | what changed (`-f text\|changes\|json\|md\|sarif`) |
@@ -170,7 +225,9 @@ Inputs, outputs and code scanning are in [docs/ci.md](https://github.com/yamacea
 `--base` and `--head` take a git revision, a directory or a stored
 baseline; `--head` defaults to the working tree. With two spec files
 instead of a project (`specprism check old.yaml new.yaml`), no
-configuration is needed. Exit codes: `0` ok, `1` check failed, `2` usage or
+configuration is needed. `--export CMD` runs a command that writes generated
+sources (such as an app's OpenAPI export) in the working tree and in a
+temporary checkout of a git `--base`, before reading them. Exit codes: `0` ok, `1` check failed, `2` usage or
 configuration error.
 
 ## Documentation
@@ -188,9 +245,14 @@ configuration error.
 
 ## Status
 
-specprism is young (0.x): the tree, selectors and file formats are settling,
-and may still change between minor versions. Code support is Python only
-for now (see "What it reads today"). Feedback and issues are welcome.
+specprism is young (0.x). Its formats freeze at 1.0: `specprism.yaml`,
+know-how and policy files, selectors, the IR, the `json` and SARIF reports,
+the CLI and its exit codes, the Action's inputs and outputs, and the MCP
+tools. Until then a minor version may change them, and every such change
+gets an "Upgrading" note in the
+[changelog](https://github.com/yamaceay/specprism/blob/main/CHANGELOG.md)
+that says what to edit; a patch version never changes a format. Feedback and
+issues are welcome.
 
 Use it from your AI tool: `specprism mcp` is an MCP server (read-only, local),
 listed in the [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.yamaceay/specprism)
@@ -198,5 +260,6 @@ and in [HOL Guard](https://hol.org/guard/extensions/mcp.specprism).
 See [docs/mcp.md](https://github.com/yamaceay/specprism/blob/main/docs/mcp.md).
 
 [![specprism MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/yamaceay/specprism/badges/card.svg)](https://glama.ai/mcp/servers/yamaceay/specprism)
+[![Reviewed by HOL Guard](https://img.shields.io/badge/HOL_Guard%20|%20specprism-2E5AAC?logo=shield&logoColor=white)](https://hol.org/guard/extensions/mcp.specprism)
 
 <!-- mcp-name: io.github.yamaceay/specprism -->

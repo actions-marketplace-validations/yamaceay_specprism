@@ -1,7 +1,183 @@
 # Changelog
 
 All notable changes. Versions follow [semantic versioning](https://semver.org/);
-while the version is 0.x, minor versions may change formats.
+while the version is 0.x, a minor version may change a format, and each
+such change has an "Upgrading" note saying what to edit; a patch version
+never changes a format. Formats freeze at 1.0 (ADR 0014 lists them).
+
+## Unreleased
+
+### Added
+
+- `check` and `diff` accept `REV:PATH` for either spec file, so you can
+  compare a file in git with your working tree or another revision.
+
+## 0.15.0 (2026-12-30)
+
+### Added
+
+- `--format plain`: the `md` report without Markdown, with aligned counts.
+- `mirrors: a` on an `equivalence` drift check: impl's changes that exactly
+  repeat a linked api change take its verdict and are shown once. So one
+  `known_change` on the committed spec explains an intended breaking change
+  in a FastAPI or `--export` setup, which before also needed one for the
+  code's copy. `init --fastapi` and `init --export` write it, and
+  `knowhow lint` suggests it (ADR 0012).
+- `same_as` on findings in the `changes`, `json` and `sarif` formats, for a
+  copy: the finding it repeats. An added field: every finding is still one
+  record, and no existing field changed. `md` shows a copy on the line of
+  the finding it repeats, and counts lines.
+
+### Changed
+
+- `check` in a terminal (stdout is a terminal, no `--output`) now prints
+  `plain` by default; use `-f md` for the old output. Files, pipes and the
+  Action, which passes `--format md`, still get `md` (ADR 0013).
+- The `md` report marks an unexplained warning ⚠️ and unexplained info ℹ️
+  instead of ❌, so only findings that fail the check get ❌. Anyone
+  grepping reports for ❌ now finds only failing ones; the summary table
+  and `json` are unchanged.
+
+### Upgrading
+
+- A setup made with `init --fastapi` or `init --export` before this
+  release: add `mirrors: a` to both entries in
+  `knowhow/drift.knowhow.yaml` (or rerun `init` with `--force`).
+
+### Fixed
+
+- The pull request that adds specprism with `init --fastapi` or
+  `init --export` no longer fails: with `--export`, a base revision without
+  `specprism.yaml` is not exported or read. That run checks drift only and
+  warns "origin/main has no specprism.yaml yet: checking drift only";
+  later pull requests are checked against their base as before. Any other
+  failure of the export at the base is still an error (ADR 0011).
+
+## 0.14.1 (2026-12-30)
+
+### Fixed
+
+- `--export` under `uvx`, and so the GitHub Action's `export` input, ran the
+  command with specprism's own isolated environment first on `PATH`, so
+  `python scripts/export_openapi.py` could not import the app ("No module
+  named 'fastapi'"). The command now runs in the caller's environment, as
+  ADR 0009 says: when specprism runs in uv's throwaway tool environment
+  (`relocatable = true` in its `pyvenv.cfg`), that environment's scripts are
+  left off `PATH`, unless the caller activated it. Every other setup (a
+  venv, a plain or conda Python, a Docker image) runs the command as before.
+
+## 0.14.0 (2026-12-30)
+
+### Added
+
+- A repository with one spec at its root (`openapi.yaml`, `openapi.yml`,
+  `openapi.json`, `swagger.yaml`, `swagger.yml` or `swagger.json`) needs no
+  `specprism.yaml`:
+  `check --base origin/main` reads it as `api`, and `knowhow/` as know-how
+  if it exists, and says so. With two such files it asks for a project file.
+- `specprism init --export CMD --output FILE` sets up any framework that
+  writes its OpenAPI or Swagger 2.0 document with a command (Spring with
+  springdoc, ASP.NET Core, NestJS, Django, Litestar, Go's swag, Rust's
+  utoipa, TypeSpec): a project that reads FILE and, with `--spec`, the same
+  drift checks as `--fastapi`. The command is not stored in
+  `specprism.yaml`; `check --export CMD` runs it. The new page
+  [Any framework](docs/frameworks.md) has the export command for each.
+
+### Fixed
+
+- A missing file says `no such file: PATH`, and a directory given for a file
+  says `is a directory, not a file: PATH`, instead of Python's
+  `[Errno 2] No such file or directory: '/absolute/path'`. The path is
+  relative to the working directory when it is inside it.
+
+Upgrading: nothing changes for projects with a `specprism.yaml`. Without
+one, a command that needs a project now reads a single `openapi.*` or
+`swagger.*` file at the root instead of stopping with an error (ADR 0010).
+
+## 0.13.0 (2026-12-29)
+
+### Added
+
+- `specprism init --fastapi app.main:app` sets up a FastAPI app: an export
+  script that writes the app's OpenAPI document, and a project that reads
+  it. With `--spec openapi.yaml`, it also writes drift checks: the committed
+  spec and the export must have the same endpoints, parameters, status
+  codes and schemas, with the same constraints.
+- `check` and `diff` take `--export CMD`, a command that writes generated
+  sources. It runs in the working tree and in a temporary checkout of a git
+  `--base`, so an export that isn't committed can still be compared across
+  revisions. It runs only when passed explicitly, never from
+  `specprism.yaml` or the MCP server. (ADR 0009)
+- The GitHub Action takes an `export` input that does the same.
+- The `drop_ref_siblings` canonicalization switch drops keys next to a
+  `$ref` in Swagger 2.0 and OpenAPI 3.0 specs, which those versions say are
+  ignored (3.1 keeps them). It is off in every profile: tools read those
+  keys, and a converter that drops them is a change worth seeing.
+
+### Fixed
+
+- Removing the last component of a kind (so the whole `requestBodies` or
+  `schemas` group goes) was breaking, though removing any one component is
+  info: a component is on the wire only where something refers to it, and
+  each use is judged where it is. The group now follows its components.
+  Removing all endpoints, webhooks or tags stays breaking.
+
+Upgrading: nothing changes for existing projects; `--export`, `init
+--fastapi`, the Action's `export` input and `drop_ref_siblings` are new and
+used only when given. A spec whose last component of a kind is removed
+now reports that as info, like the removal of each component.
+
+## 0.12.0 (2026-12-29)
+
+### Changed
+
+- A `$ref` into a schema (`#/components/schemas/Pet/properties/name`)
+  becomes a `ref` to the node it names (`api:schemas/Pet/properties/name`),
+  as a component ref does, instead of a copy of it. Copies of copies made
+  the tree grow exponentially: a 262 KB Azure spec took 283 s and became
+  15.8 million lines, and now takes 0.3 s. A node that refers to a property
+  doesn't take that property's `required`, and the ref counts as a use of
+  the whole component it starts in for `@used_in`. `expand_refs` still
+  copies. For specs with such refs the tree changes, so a stored baseline
+  shows it once. (ADR 0008, #75)
+
+### Added
+
+- Swagger 2.0: a parameter's `x-example`, the usual 2.0 extension for its
+  example, becomes its OpenAPI 3 `example`, as swagger2openapi does. The
+  tutorial says which media type is assumed when a spec gives no
+  `consumes` or `produces`.
+
+### Fixed
+
+- A parameter or header that writes out OpenAPI's default `style` and
+  `explode` (`style: form, explode: true` on a query parameter, `style:
+  simple` on a path parameter or header) is no longer a breaking change
+  against one that leaves them out. They mean the same, and both now read
+  as absent. A Swagger 2.0 `collectionFormat: multi` parameter therefore
+  matches an OpenAPI 3 one that writes only `explode: true`, as
+  swagger2openapi does.
+
+Upgrading: specs without refs into a schema extract as before. For specs
+with such refs, write stored baselines again (`specprism extract`), or
+expect a one-time `ref` change at each use site. A spec that writes out
+the default `style`/`explode` loses those attrs from its tree; know-how
+that matched them can be removed.
+
+## 0.11.0 (2026-12-29)
+
+### Added
+
+- Swagger 2.0 specs are read: they are converted to the OpenAPI 3.0 shape in
+  memory (`extractors/swagger2.py`) and extracted like any 3.0 spec, with the
+  same kinds, selectors and policy. A spec migrated from 2.0 to 3.0 diffs as
+  only what the migration changed, plus `swagger` and `openapi` on the `api`
+  node. Parts with no 3.0 equivalent (`collectionFormat: tsv`, refs deep into
+  a 2.0 path) are warned about, never dropped silently. (#54)
+
+Upgrading: nothing changes for OpenAPI 3 specs, so baselines and know-how
+need no update. A Swagger 2.0 spec that failed before now loads; the
+README, the tutorial and TROUBLESHOOTING.md say how it is read.
 
 ## 0.10.3 (2026-12-29)
 

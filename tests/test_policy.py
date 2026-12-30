@@ -368,7 +368,7 @@ def test_verdict_fails_only_on_unexplained_fail_on_severities() -> None:
     assert not judge([], a, b, expect).ok
 
 
-@pytest.mark.parametrize("fmt", ["md", "changes", "json", "text", "sarif"])
+@pytest.mark.parametrize("fmt", ["md", "plain", "changes", "json", "text", "sarif"])
 def test_payments_report(fmt: str, update_golden: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     from specprism.extractors.openapi import extract_file
 
@@ -616,7 +616,7 @@ def test_markdown_groups_repeated_findings() -> None:
 
     a, b = api(5, False), api(5, True)
     md = render("md", judge(diff(a, b), a, b), a, b)
-    assert "- ❌ **modified** ×5 `…/parameters/query/limit/schema` · maximum: `null` → `100`" in md
+    assert "- ⚠️ **modified** ×5 `…/parameters/query/limit/schema` · maximum: `null` → `100`" in md
     assert "- ❌ **removed** ×5 `…/properties/igic`" in md
     assert md.count("  - `api:") == 6 and md.count("… and 2 more") == 2         # 3 examples each
     a, b = api(3, False), api(3, True)                                             # no more than the examples
@@ -703,3 +703,35 @@ def test_usage_rules_judge_event_schemas_by_their_direction() -> None:
     assert severities(None) == {"seconds type": "breaking", "eagerness required": "breaking"}
     sent = OpenAPIConfig(usage=[UsageRule(match="api:schemas/LiveSession*", used_in=["output"])])
     assert set(severities(sent).values()) - {"info"} == set()
+
+
+def test_a_ref_into_a_schema_does_not_take_its_required() -> None:
+    x = {"type": "object", "required": ["a"], "properties": {"a": _s()}}
+    a = _api({"X": x, "Body": {"type": "object", "properties": {"c": _s()}}},
+             body={"$ref": "#/components/schemas/Body"})
+    b = _api({"X": x, "Body": {"type": "object", "properties": {
+        "c": _s(), "b": {"$ref": "#/components/schemas/X/properties/a"}}}}, body={"$ref": "#/components/schemas/Body"})
+    assert judge(diff(a, b), a, b).ok                    # an optional request property is added
+
+
+def test_a_ref_into_a_schema_carries_its_use() -> None:
+    def api(values: list[str]) -> Document:
+        x = {"type": "object", "properties": {"a": _s(enum=values)}}
+        inner = {"$ref": "#/components/schemas/X/properties/a"}
+        return _api({"X": x}, body={"type": "object", "properties": {"a": inner}},
+                    response={"$ref": "#/components/schemas/X"})
+
+    a, b = api(["p", "q"]), api(["p"])
+    assert a.get("api:schemas/X").attrs["@used_in"] == ["input", "output"]
+    assert not judge(diff(a, b), a, b).ok                # the request no longer accepts q
+
+
+def test_a_whole_component_group_goes_like_its_components() -> None:
+    body = {"content": {"application/json": {"schema": OBJ}}}
+    a = _spec(paths={"/x": {"post": _op(None, None, None, False)}, "/y": {"get": _op(None, None, None, False)}},
+              components={"requestBodies": {"Pet": body}, "schemas": {"Old": OBJ, "Keep": OBJ}})
+    b = _spec(paths={"/x": {"post": _op(None, None, None, False)}}, components={"schemas": {"Keep": OBJ}})
+    assert _severities(a, b) == {"removed api:requestBodies": "info", "removed api:schemas/Old": "info",
+                                 "removed api:endpoints/GET ~1y": "breaking"}
+    c = _spec(components={"schemas": {"Keep": OBJ}})                   # every endpoint gone
+    assert _severities(a, c)["removed api:endpoints"] == "breaking"

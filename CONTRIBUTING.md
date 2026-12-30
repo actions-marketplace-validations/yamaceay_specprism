@@ -61,9 +61,16 @@ with a small hand-written fixture that shows the pattern. Run them yourself
 when you change the diff, the policy or an extractor, and before a release.
 `bench/oasdiff.sh WORKDIR` runs oasdiff on the pairs one of those benchmarks
 left in WORKDIR, for the comparison in the case studies.
-`bench/apisguru.sh` loads every OpenAPI 3 spec in the APIs.guru directory
-(about 2,000) and checks consecutive versions of each API: run it when you
+`bench/apisguru.sh` loads every spec in the APIs.guru directory (about
+4,100, OpenAPI 3 and Swagger 2.0) and checks consecutive versions of each API: run it when you
 change how specs are read.
+`bench/swagger2openapi.sh` checks 500 Swagger 2.0 specs against their
+conversion by swagger2openapi (run in Docker): run it when you change how
+Swagger 2.0 is read.
+`bench/fastapi_drift.sh` runs four FastAPI projects' own export scripts at
+40 commits each, in Docker containers because the code is theirs, and checks
+each export against the spec committed with it: run it when you change
+`init --fastapi` or the drift checks.
 
 ```bash
 uv venv ~/.cache/sp-bench && uv pip install --python ~/.cache/sp-bench/bin/python .
@@ -72,6 +79,9 @@ SPECPRISM=~/.cache/sp-bench/bin/specprism bench/openai.sh ~/.cache/sp-bench/open
 
 The copy is not editable, so edits made while a benchmark runs do not mix
 into its results. Pass the same work directory again to reuse the download.
+`UNTIL=<commit>` pins `bench/commits.sh` (and so `openai.sh` and `github.sh`)
+and `bench/stripe.sh` to a last commit, so a rerun compares the same pairs:
+the case studies name the commits they used.
 
 Releases are cut with the scripts in `scripts/`: see
 [Releasing](https://github.com/yamaceay/specprism/blob/main/docs/releasing.md).

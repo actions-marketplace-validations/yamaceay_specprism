@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run specprism on every OpenAPI 3 spec in the APIs.guru directory.
+# Run specprism on every spec in the APIs.guru directory (OpenAPI 3 and Swagger 2.0).
 #
 #   bench/apisguru.sh [WORKDIR] [JOBS]
 #
@@ -11,18 +11,24 @@
 # consecutive versions of the same API (adyen.com/AccountService/4 -> 5) go
 # through `check`.  Each run has 120 s.  Prints the success rates, the
 # slowest specs and the failures grouped by message; WORKDIR/results.json
-# holds every run.  Swagger 2.0 specs are not read by specprism and are
-# skipped.  Not run in CI: see CONTRIBUTING.md.
+# holds every run.  Rates are given per format; a pair from a Swagger 2.0
+# version to an OpenAPI 3 one is a migration.  The specs are those of
+# APIs.guru at a pinned commit (the snapshot the case study names): an
+# existing clone in WORKDIR is moved to it.  Not run in CI: see
+# CONTRIBUTING.md.
 set -euo pipefail
 
 work=${1:-$(mktemp -d)}
 jobs=${2:-$(getconf _NPROCESSORS_ONLN)}
 specprism=${SPECPRISM:-specprism}
 
+commit=f04b8d0bcd39c52e1cf3ad7a5fe744709832ae49    # APIs.guru, 2026-04-20
+
 mkdir -p "$work"
-if [ ! -d "$work/openapi-directory" ]; then
-  git clone -q --depth 1 https://github.com/APIs-guru/openapi-directory "$work/openapi-directory"
-fi
+repo=$work/openapi-directory
+[ -d "$repo" ] || git clone -q --filter=blob:none --no-checkout https://github.com/APIs-guru/openapi-directory "$repo"
+git -C "$repo" cat-file -e "$commit^{commit}" 2>/dev/null || git -C "$repo" fetch -q origin "$commit"
+git -C "$repo" -c advice.detachedHead=false checkout -q "$commit"
 
 python3 - "$work" "$jobs" "$specprism" <<'PY'
 import json, re, subprocess, sys, time
@@ -32,7 +38,7 @@ from pathlib import Path
 
 work, jobs, specprism = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 apis = work / "openapi-directory" / "APIs"
-specs = sorted(p for p in apis.rglob("openapi.yaml"))
+specs = sorted(p for name in ("openapi.yaml", "swagger.yaml") for p in apis.rglob(name))
 
 
 def version_key(path: Path) -> list:
@@ -68,10 +74,17 @@ with ThreadPoolExecutor(jobs) as pool:
                             [("pair", [a, b]) for a, b in pairs]))
 (work / "results.json").write_text(json.dumps(results, indent=1))
 
+def group(r: dict) -> str:
+    kinds = sorted({Path(s).stem for s in r["specs"]})
+    return "migration" if len(kinds) > 1 else kinds[0]
+
+
 for kind, label in (("self", "specs that load and diff empty against themselves"),
                     ("pair", "version pairs that check")):
-    rs = [r for r in results if r["kind"] == kind]
-    print(f"{label}: {sum(r['ok'] for r in rs)} / {len(rs)} ({100 * sum(r['ok'] for r in rs) / max(len(rs), 1):.1f}%)")
+    for g in ("openapi", "swagger", "migration"):
+        if rs := [r for r in results if r["kind"] == kind and group(r) == g]:
+            ok = sum(r["ok"] for r in rs)
+            print(f"{label} ({g}): {ok} / {len(rs)} ({100 * ok / len(rs):.1f}%)")
 times = sorted(r["seconds"] for r in results if r["kind"] == "self")
 print(f"self-diff time: median {times[len(times) // 2]} s, p95 {times[int(len(times) * .95)]} s, max {times[-1]} s")
 for r in sorted(results, key=lambda r: -r["seconds"])[:5]:

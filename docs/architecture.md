@@ -11,7 +11,7 @@ read the [Tutorial](tutorial.md).
  ───────                 ───────              ───────                 ───────────────           ──────
  openapi.yaml ─┐
  src/**/*.py  ─┼─ extractors ─▶ Document ─▶ diff(A, B) ──┐
- (git rev or   │   (plugins)    (one tree)  drift(B)  ───┴▶ Change[] ─▶ know-how ─▶ policy ─▶ Verdict ─▶ text / md / sarif / json
+ (git rev or   │   (plugins)    (one tree)  drift(B)  ───┴▶ Change[] ─▶ know-how ─▶ policy ─▶ Verdict ─▶ text / md / plain / sarif / json
   working tree)┘                                                    (explained?)  (severity)
 ```
 
@@ -36,12 +36,14 @@ selectors only ([ADR 0001](adr/0001-one-tree-and-plugins.md)).
 src/specprism/
   service.py          the operations as a typed API: what the CLI and the MCP server call
   cli.py              the `specprism` command (Typer), thin over service; loads command-group plugins
+  starter.py          the files `specprism init` writes (plain, for a FastAPI app, or for an export command)
   core/
     ir.py             Node, Document, SourceRef: the tree
     selector.py       Selector ("api:schemas/Payment"), patterns ("api:schemas/*")
     serialize.py      the tree as stable YAML (extract output, baselines)
     config.py         specprism.yaml: Project, Source
-    gitio.py          Files: read sources from the working tree, a directory or a git revision
+    gitio.py          Files: read sources from the working tree, a directory or a git revision;
+                      checkout(): a temporary worktree, for --export
     compare.py        diff settings: comparators, profiles, rename detection
     diff.py           diff(A, B) -> list[Change]
     knowhow/          know-how (import everything from specprism.core.knowhow)
@@ -53,10 +55,11 @@ src/specprism/
       migrate.py      know-how v2 -> v3
     typemap.py        type equivalence for drift checks (OpenAPI <-> Python)
     policy.py         severities, judge() -> Verdict
-    report.py         text, changes, json, md, sarif
+    report.py         text, changes, json, md, plain, sarif
   extractors/
     __init__.py       the Extractor interface, build(project, files) -> Document
     openapi.py        OpenAPI 3.0 / 3.1
+    swagger2.py       Swagger 2.0 -> the OpenAPI 3.0 shape, read by openapi.py
     pyrules/          Python, driven by YAML rules (ast only, never imports code)
   policies/*.yaml     built-in severity rules, one file per extractor
   presets/*.rules.yaml  built-in pyrules rule files (pydantic, dataclasses, typer)
@@ -95,9 +98,19 @@ On members: `required: true`, and `alias` for the wire name when it differs
 from the member's name. `type` may be spelled in the reader's own language
 (`int`, `Decimal`); know-how's type map translates it.
 
+A node that stands for another one carries `ref`, the other node's
+selector: a use of a component (`ref: api:schemas/Money`), or of a node
+inside a schema (`ref: api:schemas/Pet/properties/name`, ADR 0008).
+Policies and drift checks read such a node through its `ref`, its own attrs
+winning. It doesn't take a property's `required`, which belongs to the
+property's place in its parent (`Node.lent`).
+
 An attr at its default is left out, so an absent attr means its default:
 false for flags (`required`, `nullable`), true for `additionalProperties`,
-0 for `minLength`, `minItems` and `minProperties`. A reader that follows
+0 for `minLength`, `minItems` and `minProperties`. A parameter's or
+header's `style` and `explode` follow OpenAPI: `style` is `form` in a query
+or cookie and `simple` elsewhere, and `explode` is true exactly for `form`.
+A reader that follows
 these names can be compared with an OpenAPI spec by know-how `equivalence`
 entries, with no mapping of its own. MCP clients read the same text at
 `specprism://docs/vocabulary`.
@@ -123,7 +136,8 @@ diff rules) add `*` (within a segment) and `**` (any depth).
 
 A `Finding` is a `Change` with its `status` (`explained`, `suppressed`,
 `unexplained`), `severity` (`info`, `warning`, `breaking`), and the ids,
-reasons and notes of the know-how that matched. A `Verdict` holds the
+reasons and notes of the know-how that matched, and `same_as` when it
+repeats another finding under a `mirrors: a` entry (ADR 0012). A `Verdict` holds the
 findings, the violated `expect` entries and `fail_on`; `verdict.ok` decides
 the exit code.
 
@@ -274,6 +288,11 @@ command that prints how to install its extra. The operations are in
 | `write(text, output)` | print, or write to a file |
 | `errors` | decorator: expected failures print `error: ...` and exit 2 |
 | `show_hits(title, hits, limit)` | print pyrules matches |
+
+When `evaluate` receives `specs`, `service.pair` builds one implicit OpenAPI
+project per argument. A local file uses the working tree. For `REV:PATH`,
+the extractor gets `PATH` and reads the spec and its relative references
+through `GitFiles` at `REV` ([ADR 0015](adr/0015-rev-path-specs.md)).
 
 ```python
 import typer

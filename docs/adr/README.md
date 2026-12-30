@@ -14,3 +14,11 @@ is not edited once accepted: a later record supersedes it.
 | [0005](0005-derived-attrs.md) | Derived attrs: computed facts live in the tree, marked with `@` | accepted |
 | [0006](0006-ai-integration-through-mcp.md) | AI integration through MCP, not built-in drafting | accepted |
 | [0007](0007-readers.md) | Readers: standard exports first, rules second, your own third | accepted |
+| [0008](0008-refs-into-a-schema.md) | A ref into a schema points at its node | accepted |
+| [0009](0009-export-commands.md) | Generated sources come from a command that is passed explicitly | accepted |
+| [0010](0010-a-root-spec-is-a-project.md) | One spec at the root is a project | accepted |
+| [0011](0011-the-pr-that-adds-the-setup.md) | The change that adds the setup is checked for drift only | accepted |
+| [0012](0012-mirrored-changes.md) | A change that repeats a linked change takes its verdict | accepted |
+| [0013](0013-plain-text-in-a-terminal.md) | `check` writes plain text to a terminal | accepted |
+| [0014](0014-formats-freeze-at-1-0.md) | Formats freeze at 1.0; until then each change says how to upgrade | accepted |
+| [0015](0015-rev-path-specs.md) | Spec arguments can name files at git revisions | accepted |

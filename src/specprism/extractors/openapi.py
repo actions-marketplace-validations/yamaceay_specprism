@@ -1,5 +1,5 @@
 """
-openapi.py  -  OpenAPI 3.0 / 3.1 document -> canonical IR namespace node.
+openapi.py  -  OpenAPI 3.0 / 3.1 (or Swagger 2.0) document -> canonical IR namespace node.
 
 Layout (namespace ``api`` by default; ``kind`` on the right)::
 
@@ -35,8 +35,12 @@ References
 ----------
 A ``$ref`` to ``#/components/<type>/<name>`` (types above) becomes
 ``attrs.ref = "api:<type>/<name>"`` and the component is emitted once, so a
-change to a shared schema is reported once.  ``$ref`` siblings are kept.
-Other refs (path items, callbacks, deep pointers) are inlined.  A ref that
+change to a shared schema is reported once.  A ``$ref`` into a schema of the
+spec (``#/components/schemas/X/properties/a/items``) becomes a ``ref`` to the
+node it names (``api:schemas/X/properties/a/items``) the same way, as that
+node is emitted already; copying it instead lets refs nested in it multiply
+the tree.  ``$ref`` siblings are kept.  Other refs (path items, callbacks,
+pointers into anything else) are inlined.  A ref that
 cannot be resolved, or that would recurse, is kept as ``attrs["$ref"]``.
 
 Refs into other files (``./schemas.yaml#/Pet``, ``../common/Error.yaml``) are
@@ -94,6 +98,11 @@ Members of ``oneOf`` / ``anyOf`` / ``allOf`` are keyed by ref target name,
 else ``title``, else ``type``, else ``[i]`` (``[i]`` appended on clashes), so
 reordering them is not a change.
 
+A parameter's or header's ``style`` and ``explode`` at the values OpenAPI
+gives them when absent (``form`` in a query or cookie, ``simple`` elsewhere;
+``explode`` true exactly for ``form``) are left out, like any attr at its
+default, so writing them out is not a change.
+
 Canonicalization (configurable)
 -------------------------------
 ``fold_nulls``     3.0 ``nullable``, 3.1 ``type: [X, "null"]`` and a
@@ -111,8 +120,14 @@ Canonicalization (configurable)
 ``flatten_allof``  ``allOf`` of plain objects is merged into its parent when no
                    keyword clashes (differing prose is not a clash; the outer or
                    first wins).
-``expand_refs``    components are inlined where used (they are still emitted);
-                   recursion stops at a ``ref`` attr.
+``expand_refs``    components, and refs into a schema, are inlined where used
+                   (they are still emitted); recursion stops at a ``ref`` attr.
+``drop_ref_siblings``  in a Swagger 2.0 or OpenAPI 3.0 spec, keys next to a
+                   ``$ref`` are dropped, as those versions say they are ignored
+                   (3.1 allows them, so it keeps them).  Off in every profile:
+                   tools such as code generators read them, and converters
+                   such as swagger2openapi drop them, so by default a
+                   migration shows what was lost.
 
 Profiles: ``strict`` (none), ``standard`` (all but flatten_allof and
 expand_refs; default), ``lenient`` (standard + flatten_allof).  Rules scope switches to selector
@@ -147,13 +162,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ..core.config import Source
 from ..core.gitio import Files
 from ..core.ir import AttrValue, Document, Node, SourceRef
-from ..core.selector import Selector, match, parse_pattern
+from ..core.selector import Selector, match, parse, parse_pattern
 from ..core.vocabulary import FALSE_BY_DEFAULT, is_default
+from . import swagger2
 
 PRODUCER = "openapi@1"
 GROUP = "openapi.group"
 
 METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+# the style a parameter has without one, by where it is; a header's is simple
+STYLES = {"query": "form", "cookie": "form", "path": "simple", "header": "simple"}
 COMPONENTS = ("schemas", "parameters", "requestBodies", "responses", "headers",
               "securitySchemes", "examples", "links")
 TOP_LEVEL = frozenset({"paths", "webhooks", "components", "tags"})
@@ -193,6 +211,7 @@ class Canon(BaseModel):
     invert_not: bool | None = None
     flatten_allof: bool | None = None
     expand_refs: bool | None = None
+    drop_ref_siblings: bool | None = None
 
 
 class CanonRule(Canon):
@@ -205,7 +224,7 @@ class CanonRule(Canon):
 
 
 _STANDARD = Canon(fold_nulls=True, sort_enums=True, const_as_enum=True, unwrap_unions=True,
-                  invert_not=True, flatten_allof=False, expand_refs=False)
+                  invert_not=True, flatten_allof=False, expand_refs=False, drop_ref_siblings=False)
 
 PROFILES: dict[str, Canon] = {
     "strict": Canon(**dict.fromkeys(Canon.model_fields, False)),
@@ -301,7 +320,9 @@ _C1 = re.compile("[\x80-\x84\x86-\x9f]")                  # not printable in YAM
 
 
 def parse_spec(text: str, name: str = "<spec>") -> dict[str, Any]:
-    """Parse JSON or YAML text; reject anything that is not OpenAPI 3.x.
+    """Parse JSON or YAML text; reject anything that is not OpenAPI 3.x or Swagger 2.0.
+
+    Swagger 2.0 comes back in the OpenAPI 3.0 shape (see ``swagger2``).
 
     YAML mappings remember their line, which becomes each node's ``source``.
     C1 control characters, usually an encoding slip inside a description, are
@@ -309,10 +330,9 @@ def parse_spec(text: str, name: str = "<spec>") -> dict[str, Any]:
     """
     data = _parse(text, name)
     if isinstance(data, dict) and str(data.get("swagger", "")).startswith("2."):
-        raise ValueError(f"{name}: Swagger 2.0 is not supported: convert it to OpenAPI 3 first "
-                         "(e.g. with swagger2openapi)")
+        return swagger2.convert(data, name)
     if not isinstance(data, dict) or not str(data.get("openapi", "")).startswith("3."):
-        raise ValueError(f"{name}: not an OpenAPI 3.x document")
+        raise ValueError(f"{name}: not an OpenAPI 3.x or Swagger 2.0 document")
     return data
 
 
@@ -392,15 +412,18 @@ class _Extractor:
         self._docs: dict[str, Any] = {self.path: spec}                         # parsed files, by path
         self._stack: list[str] = []          # refs being inlined, as file#pointer (cycle guard)
         self._warned: set[str] = set()
+        self._inners: dict[str, str] = {}    # ref attrs made by _inner -> the $ref they come from
+        version = str(self.spec.get("openapi", ""))
+        self._siblings_ignored = "swagger" in self.spec or version.startswith("3.0")
 
         schema: Build = partial(self._schema, "openapi.schema")
         content = self._group(self._obj("openapi.media", {"schema": schema}))
         holder = {"schema": schema, "content": content}
-        header = self._obj("openapi.header", holder)
+        header = self._obj("openapi.header", holder, fold=_wire_defaults)
         request = self._obj("openapi.request", {"content": content})
         response = self._obj("openapi.response",
                              {"headers": self._group(header, key=str.lower), "content": content})
-        self._param = self._obj("openapi.parameter", holder)
+        self._param = self._obj("openapi.parameter", holder, fold=_wire_defaults)
         self._operation = self._obj("openapi.operation", {
             "parameters": self._parameters,
             "requestBody": request,
@@ -409,7 +432,7 @@ class _Extractor:
         })
         self._components: dict[str, Build] = {
             "schemas": schema,
-            "parameters": self._obj("openapi.parameter", holder),
+            "parameters": self._param,
             "requestBodies": request,
             "responses": response,
             "headers": header,
@@ -432,18 +455,21 @@ class _Extractor:
             _add(node, self._operations(Node(kind=GROUP, name=key), spec.get(label), sel.child(key)))
         tags = {t["name"]: t for t in spec.get("tags") or () if isinstance(t, dict) and "name" in t}
         _add(node, self._group(self._tag)("tags", tags, sel.child("tags")))
+        _unpoint(node, self._inners)
         return node
 
     # -- generic builders ---------------------------------------------------
 
     def _obj(self, kind: str, struct: Mapping[str, Build] | None = None,
-             skip: Collection[str] = frozenset()) -> Build:
-        """Builder for an object whose *struct* keys become children, the rest attrs."""
+             skip: Collection[str] = frozenset(), fold: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+             ) -> Build:
+        """Builder for an object whose *struct* keys become children, the rest attrs (*fold*ed first)."""
         struct = struct or {}
 
         def build(name: str, raw: Any, sel: Selector) -> Node:
             with self._resolved(raw, sel) as (body, ref):
                 body = body if isinstance(body, dict) else {}
+                body = fold(body) if fold else body
                 node = Node(kind=kind, name=name, source=self._source(raw),
                             attrs=self._attrs(body, sel, struct.keys() | skip) | ref)
                 for key, child in struct.items():
@@ -480,7 +506,8 @@ class _Extractor:
                 for method in METHODS:
                     if isinstance(op := item.get(method), dict):
                         name = f"{method.upper()} {path}"
-                        params = {self._param_key(p) or i: p                  # unnamed: kept apart, to warn
+                        drop = self._drops(sel.child(name).child("parameters"))
+                        params = {self._param_key(p, drop) or i: p            # unnamed: kept apart, to warn
                                   for i, p in enumerate([*shared, *(op.get("parameters") or [])])}
                         node = self._operation(name, {**op, "parameters": [*params.values()]},
                                                sel.child(name))
@@ -496,7 +523,7 @@ class _Extractor:
     def _parameters(self, name: str, raw: Any, sel: Selector) -> Node:
         node = Node(kind=GROUP, name=name)
         for p in raw if isinstance(raw, list) else ():
-            if (key := self._param_key(p)) is None:
+            if (key := self._param_key(p, self._drops(sel))) is None:
                 src = self._source(p)
                 where = f"{src.file}:{src.line}" if src else str(sel)
                 warnings.warn(f"{where}: parameter without 'in' or 'name': skipped", stacklevel=2)
@@ -506,9 +533,9 @@ class _Extractor:
             loc.add(self._param(pname, p, sel.child(where).child(pname)))
         return node
 
-    def _param_key(self, raw: Any) -> tuple[str, str] | None:
+    def _param_key(self, raw: Any, drop: bool) -> tuple[str, str] | None:
         """``(in, name)`` of a parameter (header names lower-cased), or None if either is missing."""
-        p = self._peek(raw)
+        p = self._peek(raw, drop)
         where, name = str(p.get("in", "")), str(p.get("name", ""))
         if not where or not name:
             return None
@@ -531,7 +558,7 @@ class _Extractor:
             if canon.const_as_enum and "const" in body and "enum" not in body:
                 body = {("enum" if k == "const" else k): ([v] if k == "const" else v) for k, v in body.items()}
             if canon.flatten_allof:
-                body = self._flatten_allof(body, expand=bool(canon.expand_refs))
+                body = self._flatten_allof(body, expand=bool(canon.expand_refs), drop=self._drops(sel))
             if "$ref" in body and not ref:                       # folded onto a $ref member
                 return self._schema(kind, name, body, sel)
             body = {k: v for k, v in body.items() if not is_default(k, v)}
@@ -568,11 +595,11 @@ class _Extractor:
                 _add(node, group)
             return node
 
-    def _flatten_allof(self, s: dict[str, Any], *, expand: bool) -> dict[str, Any]:
+    def _flatten_allof(self, s: dict[str, Any], *, expand: bool, drop: bool) -> dict[str, Any]:
         parts = s.get("allOf")
         if not isinstance(parts, list):
             return s
-        members = [self._peek(p) if expand else p for p in parts]
+        members = [self._peek(p, drop) if expand else p for p in parts]
         if not all(isinstance(m, dict) and not m.keys() & {"$ref", "not", *VARIANTS} for m in members):
             return s
         merged = {k: v for k, v in s.items() if k != "allOf"}
@@ -641,10 +668,13 @@ class _Extractor:
         pushed, ref = 0, {}
         try:
             while isinstance(raw, dict) and isinstance(target := raw.get("$ref"), str):
-                rest = {k: v for k, v in raw.items() if k != "$ref"}
+                rest = {} if self._drops(sel) else {k: v for k, v in raw.items() if k != "$ref"}
                 key = self._key(target, self._here(), raw)
+                expand = self.cfg.at(sel).expand_refs
                 component = self._component(key)
-                keep = (component and not self.cfg.at(sel).expand_refs) or key in self._stack
+                if not component and not expand and (component := self._inner(key)):
+                    self._inners[component] = target
+                keep = (component and not expand) or key in self._stack
                 value = _MISSING if keep else self._pointer(key, target, raw)
                 if value is _MISSING:
                     ref = {"ref": component} if component else {"$ref": target}
@@ -657,8 +687,12 @@ class _Extractor:
         finally:
             del self._stack[len(self._stack) - pushed:]
 
-    def _peek(self, raw: Any) -> dict[str, Any]:
-        """Follow *raw*'s ``$ref`` chain without emitting anything."""
+    def _drops(self, sel: Selector) -> bool:
+        """True if keys next to a ``$ref`` are dropped at *sel* (``drop_ref_siblings``)."""
+        return bool(self.cfg.at(sel).drop_ref_siblings and self._siblings_ignored)
+
+    def _peek(self, raw: Any, drop: bool = False) -> dict[str, Any]:
+        """Follow *raw*'s ``$ref`` chain without emitting anything (*drop*: without its siblings)."""
         seen: set[str] = set()
         here = self._here()
         while isinstance(raw, dict) and isinstance(target := raw.get("$ref"), str):
@@ -667,7 +701,7 @@ class _Extractor:
                 break
             seen.add(key)
             here = key.partition("#")[0]
-            raw = {**value, **{k: v for k, v in raw.items() if k != "$ref"}}
+            raw = {**value, **({} if drop else {k: v for k, v in raw.items() if k != "$ref"})}
         return raw if isinstance(raw, dict) else {}
 
     def _key(self, ref: str, here: str, at: Any) -> str | None:
@@ -728,6 +762,31 @@ class _Extractor:
             return str(Selector(self.ns, (segs[1], segs[2])))
         return None
 
+    def _inner(self, key: str | None) -> str | None:
+        """The selector of the node *key* names inside a schema of the spec itself
+        (``#/components/schemas/X/properties/a/items``), or None if it does not name one."""
+        file, _, frag = (key or "").partition("#")
+        segs = _segments(f"#{frag}") if key and file == self.path else None
+        if not segs or len(segs) < 4 or segs[:2] != ["components", "schemas"]:
+            return None
+        cur, names, i = (self.spec.get("components") or {}).get("schemas", {}).get(segs[2]), segs[1:3], 3
+        while i < len(segs):
+            if not isinstance(cur, dict) or "$ref" in cur:      # through a ref or a non-schema
+                return None
+            k, value, nxt = segs[i], cur.get(segs[i]), segs[i + 1] if i + 1 < len(segs) else None
+            if k in SUBSCHEMA:
+                names, cur, i = [*names, k], value, i + 1
+            elif k in SUBSCHEMA_MAPS and isinstance(value, dict) and nxt in value:
+                names, cur, i = [*names, k, nxt], value[nxt], i + 2
+            elif k in STRUCTURAL and isinstance(value, list) and nxt and nxt.isdigit() and int(nxt) < len(value):
+                label = (_variant_names(value) if k in VARIANTS else [f"[{j}]" for j in range(len(value))])[int(nxt)]
+                if k in VARIANTS and "[" in label:   # named by position, which fold_nulls can shift
+                    return None
+                names, cur, i = [*names, k, label], value[int(nxt)], i + 2
+            else:
+                return None
+        return str(Selector(self.ns, tuple(names))) if isinstance(cur, dict) else None
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -753,9 +812,10 @@ def _mark_usage(api: Node, rules: list[UsageRule]) -> None:
     used: dict[str, set[str]] = {}
 
     def targets(node: Node) -> Iterator[str]:
-        """Components *node* refers to: its ``ref`` and its discriminator mapping."""
+        """Components *node* refers to: its ``ref`` (one into a schema counts for the whole
+        component it starts in, so the use is never missed) and its discriminator mapping."""
         if isinstance(ref := node.attrs.get("ref"), str):
-            yield ref
+            yield str(Selector(api.name, parse(ref).segments[:2]))
         for key, value in node.attrs.items():
             if key.startswith("discriminator.mapping.") and isinstance(value, str):
                 segs = _segments(value) if value.startswith("#") else ["components", "schemas", value]
@@ -832,6 +892,33 @@ def _scalar(v: Any) -> AttrValue:
 
 def _is_null(v: Any) -> bool:
     return isinstance(v, dict) and v.get("type") == "null" and v.keys() <= {"type", *PROSE}
+
+
+def _unpoint(api: Node, inners: dict[str, str]) -> None:
+    """Turn a ``ref`` made by ``_inner`` whose node canonicalization folded away (a one-member
+    ``allOf``, say) back into the ``$ref`` it came from, as a pointer the tree cannot resolve."""
+    def find(sel: str) -> Node | None:
+        node: Node | None = api
+        for seg in parse(sel).segments:
+            node = node.children.get(seg) if node else None
+        return node
+
+    missing = {sel for sel in inners if find(sel) is None}
+    stack = [api]
+    while missing and stack:
+        node = stack.pop()
+        if (ref := node.attrs.get("ref")) in missing:
+            node.attrs = {k: v for k, v in node.attrs.items() if k != "ref"} | {"$ref": inners[ref]}
+        stack.extend(node.children.values())
+
+
+def _wire_defaults(body: dict[str, Any]) -> dict[str, Any]:
+    """A parameter or header without ``style`` and ``explode`` set to the values they have when absent:
+    ``form`` in a query or cookie, ``simple`` elsewhere; ``explode`` true exactly for ``form``."""
+    default = STYLES.get(body.get("in", "header"))
+    style = body.get("style", default)
+    return {k: v for k, v in body.items()
+            if not (k == "style" and v == default or k == "explode" and v is (style == "form"))}
 
 
 def _fold_nulls(s: dict[str, Any]) -> dict[str, Any]:

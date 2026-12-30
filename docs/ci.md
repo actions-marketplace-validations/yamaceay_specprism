@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: yamaceay/specprism@v0.10.3
+      - uses: yamaceay/specprism@v0.15.0
 ```
 
 That compares the PR with its base branch (fetched if the checkout is
@@ -40,12 +40,13 @@ adds it to the job summary, and fails the job on unexplained changes at a
 | `fail` | `true` | fail on exit code 1; errors (exit code 2) always fail |
 | `version` | the action's tag | specprism version from PyPI |
 | `from` | | install from a pip spec or path instead (e.g. `.`) |
+| `export` | | shell command that writes generated sources first (`--export`): in the PR's working tree and in a temporary checkout of the base |
 
 Outputs: `exit-code` (0, 1 or 2) and `report` (path of the Markdown report),
 for later steps:
 
 ```yaml
-      - uses: yamaceay/specprism@v0.10.3
+      - uses: yamaceay/specprism@v0.15.0
         id: specprism
         with:
           args: --knowhow knowhow/
@@ -54,7 +55,25 @@ for later steps:
         run: echo "needs an explanation before release"
 ```
 
-The same steps by hand, without the action, are `uvx specprism@0.10.3 check
+For a FastAPI app set up with `specprism init --fastapi` (see the
+[tutorial](https://github.com/yamaceay/specprism/blob/main/TUTORIAL.md#spec--code-drift)),
+install the app first, so the export can import it:
+
+```yaml
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - run: pip install -e .
+      - uses: yamaceay/specprism@v0.15.0
+        with:
+          export: python scripts/export_openapi.py
+```
+
+The pull request that adds the setup checks drift only, because its base
+has no `specprism.yaml` to export from; it says so in the log. Once it is
+merged, later pull requests are checked for breaking changes too.
+
+The same steps by hand, without the action, are `uvx specprism@0.15.0 check
 --base "origin/${{ github.base_ref }}" --format md -o specprism.md` after a
 checkout with `fetch-depth: 0`.
 
@@ -80,7 +99,7 @@ well as) a comment, add:
       - name: SARIF
         if: always()
         run: |
-          uvx specprism@0.10.3 check \
+          uvx specprism@0.15.0 check \
             --base "origin/${{ github.base_ref }}" --format sarif -o specprism.sarif || true
 
       - uses: github/codeql-action/upload-sarif@v4
