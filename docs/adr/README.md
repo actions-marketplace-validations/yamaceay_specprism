@@ -20,3 +20,4 @@ is not edited once accepted: a later record supersedes it.
 | [0011](0011-the-pr-that-adds-the-setup.md) | The change that adds the setup is checked for drift only | accepted |
 | [0012](0012-mirrored-changes.md) | A change that repeats a linked change takes its verdict | accepted |
 | [0013](0013-plain-text-in-a-terminal.md) | `check` writes plain text to a terminal | accepted |
+| [0014](0014-formats-freeze-at-1-0.md) | Formats freeze at 1.0; until then each change says how to upgrade | accepted |
